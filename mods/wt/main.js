@@ -221,7 +221,7 @@ export default class Worktrees extends View {
   // Kept until the list or the text changes: render, keys and clicks all ask for it.
   items() {
     const typed = this.text.trim();
-    if (this.memo?.list === this.list && this.memo.typed === typed) return this.memo.rows;
+    if (this.memo && this.memo.list === this.list && this.memo.typed === typed) return this.memo.rows;
     const shown = this.shown();
     const rows = typed && !shown.some((c) => c.branch === typed) ? [...shown, { create: typed, key: `create:${typed}` }] : shown;
     this.memo = { list: this.list, typed, rows, matched: shown.length };
