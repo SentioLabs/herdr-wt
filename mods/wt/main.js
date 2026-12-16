@@ -119,6 +119,7 @@ export default class Worktrees extends View {
     this.picked = new Set(); // paths of the checked worktrees
     this.scroll = VirtualListScrollHandle.new();
     this.pressX = null; // where the last press in the list landed, read by its click
+    this.pointerY = null; // the pointer's height in the list, null while it's outside
     this.input = InputState.new({ value: this.text, placeholder: "filter worktrees" });
     this.input.on("change", (_e, cx) => { this.text = this.input.value(); this.error = ""; this.at = 0; this.confirm = null; cx.notify(); });
     this.input.on("submit", (_e, cx) => this.go(cx));
@@ -232,6 +233,20 @@ export default class Worktrees extends View {
     return (this.list ?? []).filter((c) => !f || c.hay.includes(f));
   }
 
+  // The row under the pointer, or -1. Hover styles inside a virtual list repaint only when
+  // something else redraws, so the list tracks the pointer and draws the highlight itself.
+  hovered() {
+    if (this.pointerY == null) return -1;
+    return Math.floor((this.pointerY + this.scroll.offset().y) / ROW_HEIGHT);
+  }
+
+  // Store where the pointer is, and redraw only when that moves it to another row.
+  point(y, cx) {
+    const before = this.hovered();
+    this.pointerY = y == null ? null : y / (settings().zoom || 1);
+    if (this.hovered() !== before) cx.notify();
+  }
+
   // A click on a row of the list. The checkbox column checks, the rest opens or creates.
   clickRow(key, cx) {
     const rows = this.items();
@@ -330,6 +345,7 @@ export default class Worktrees extends View {
     const spaceList = spaces();
     const paneList = panes();
     const checkouts = all.filter((x) => x.path);
+    const hover = this.hovered();
     // Rows render inside a virtual list: no handlers here, the list's on_item_click has them.
     const createRow = (c, i) =>
       h_flex()
@@ -341,7 +357,7 @@ export default class Worktrees extends View {
         .rounded(7)
         .cursor_pointer()
         .when(i === this.at, (el) => el.bg(t.selected))
-        .when(i !== this.at, (el) => el.hover((s) => s.bg(t.hover)))
+        .when(i !== this.at && i === hover, (el) => el.bg(t.hover))
         .child(div().flex_none().w(BOX).text_color(t.accent).child("+"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(`Create ${c.create}`))
         .child(div().flex_none().text_size(11).text_color(t.dim).child("wt switch -c"));
@@ -373,7 +389,7 @@ export default class Worktrees extends View {
         .items_center()
         .rounded(7)
         .when(on, (el) => el.bg(t.selected))
-        .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+        .when(!on && i === hover, (el) => el.bg(t.hover))
         .child(box)
         .child(v_flex().flex_1().min_w(0).h_full().justify_center().cursor_pointer().child(
           h_flex()
@@ -408,13 +424,18 @@ export default class Worktrees extends View {
               .relative()
               .flex_1()
               .min_h(0)
+              // A press comes before its click: note where it landed for clickRow. It sits
+              // here because the virtual list itself never reports on_mouse_down.
+              .on_mouse_down("left", (e) => { this.pressX = e.local_position ? e.local_position.x / (settings().zoom || 1) : null; })
+              .on_mouse_move((e, cx) => this.point(e.local_position.y, cx))
+              .on_hover((inside, cx) => { if (!inside) this.point(null, cx); })
+              // A scroll moves rows under a still pointer. Redraw once it has landed.
+              .on_scroll_wheel((_e, cx) => cx.timer.after(16, (cx) => cx.notify()))
               .child(
                 v_virtual_list("wt-list", rows.length, ROW_HEIGHT, (i) => rows[i].key,
                   (range) => rows.slice(range.start, range.end).map((c, k) => row(c, range.start + k)))
                   .track_scroll(this.scroll)
                   .size_full()
-                  // A press comes before its click: note where it landed for clickRow.
-                  .on_mouse_down("left", (e) => { this.pressX = e.local_position ? e.local_position.x / (settings().zoom || 1) : null; })
                   .on_item_click((key, cx) => this.clickRow(key, cx)),
               )
               .when(rows.length === 0, (el) => el.child(div().absolute().top(0).p(10).text_color(t.dim).child("No matching worktrees.")))
