@@ -6,8 +6,11 @@
 // the shown space), { branch } to switch to it at once, { tab, argv } for its new space.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, Checkbox, ScrollHandle } from "gpui-base";
-import { run, props, closeOverlay, theme, spaces, panes, terminals, exec, home } from "herdr";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { run, props, closeOverlay, theme, spaces, panes, terminals, exec, home, settings } from "herdr";
+
+// Rows are this tall, and the checkbox sits this far in from a row's left edge.
+const ROW_HEIGHT = 44, ROW_PAD = 10, BOX = 16;
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s, all = panes()) {
@@ -37,12 +40,25 @@ async function branches(repo, on) {
   // working_tree and commit.timestamp on each item, and names remote branches "origin/foo".
   return (Array.isArray(json) ? json : json.items).map((i) => {
     const w = i.worktree?.path ? i.worktree : i.path ? { path: i.path, main: i.is_main, changes: i.working_tree } : null;
+    const remote = typeof i.remote === "string" ? i.remote : null;
     return {
-      path: w?.path, branch: i.branch, main: Boolean(w?.main), remote: typeof i.remote === "string" ? i.remote : null,
+      path: w?.path, branch: i.branch, main: Boolean(w?.main), remote,
       at: Date.parse(i.head?.committed_at ?? "") / 1000 || i.commit?.timestamp || 0,
       dirty: Object.entries(w?.changes ?? {}).some(([k, v]) => k !== "diff" && v),
+      // What the filter matches, lowercased once rather than on every keystroke.
+      hay: `${i.branch ?? ""} ${w?.path ?? ""}`.toLowerCase(),
+      // The row's identity in the virtual list: a path, or else a branch on its remote.
+      key: w?.path ?? `${remote ?? ""}:${i.branch}`,
     };
   });
+}
+
+// Whether a press at x, in the row's own pixels, lands on its checkbox. Rows span the
+// list's full width, so x across the list is x across the row. The zone is the box plus a
+// little slack: a wider one would check a row the user meant to open.
+function hitsCheckbox(x) {
+  const slack = 4;
+  return x >= ROW_PAD - slack && x <= ROW_PAD + BOX + slack;
 }
 
 // Extra `wt remove` flags for checkout c. wt alone deletes the branch only if
@@ -101,7 +117,8 @@ export default class Worktrees extends View {
     this.at = 0;
     this.confirm = null; // the checkouts armed for removal: a second ⌘⇧⌫ removes them
     this.picked = new Set(); // paths of the checked worktrees
-    this.scroll = ScrollHandle.new();
+    this.scroll = VirtualListScrollHandle.new();
+    this.pressX = null; // where the last press in the list landed, read by its click
     this.input = InputState.new({ value: this.text, placeholder: "filter worktrees" });
     this.input.on("change", (_e, cx) => { this.text = this.input.value(); this.error = ""; this.at = 0; this.confirm = null; cx.notify(); });
     this.input.on("submit", (_e, cx) => this.go(cx));
@@ -200,15 +217,31 @@ export default class Worktrees extends View {
   }
 
   // The matching rows, then a "Create" row unless the text names a branch exactly.
+  // Kept until the list or the text changes: render, keys and clicks all ask for it.
   items() {
     const typed = this.text.trim();
-    const rows = this.shown();
-    return typed && !rows.some((c) => c.branch === typed) ? [...rows, { create: typed }] : rows;
+    if (this.memo?.list === this.list && this.memo.typed === typed) return this.memo.rows;
+    const shown = this.shown();
+    const rows = typed && !shown.some((c) => c.branch === typed) ? [...shown, { create: typed, key: `create:${typed}` }] : shown;
+    this.memo = { list: this.list, typed, rows, matched: shown.length };
+    return rows;
   }
 
   shown() {
     const f = this.text.trim().toLowerCase();
-    return (this.list ?? []).filter((c) => !f || `${c.branch ?? ""} ${c.path ?? ""}`.toLowerCase().includes(f));
+    return (this.list ?? []).filter((c) => !f || c.hay.includes(f));
+  }
+
+  // A click on a row of the list. The checkbox column checks, the rest opens or creates.
+  clickRow(key, cx) {
+    const rows = this.items();
+    const i = rows.findIndex((c) => c.key === key);
+    if (i < 0) return;
+    const c = rows[i];
+    if (this.removable(c) && this.pressX != null && hitsCheckbox(this.pressX)) this.toggle(c);
+    else if (c.path) return this.open(c);
+    else { this.at = i; this.text = c.create ?? c.branch; this.go(cx); }
+    cx.notify();
   }
 
   open(c) {
@@ -291,59 +324,58 @@ export default class Worktrees extends View {
     const t = theme();
     const r = this.repo;
     const rows = this.items();
-    const matched = this.shown().length;
+    const matched = this.memo?.matched ?? 0;
     const all = this.list ?? [];
+    // Built once a frame. Each visible row looks up its space against these.
     const spaceList = spaces();
     const paneList = panes();
+    const checkouts = all.filter((x) => x.path);
+    // Rows render inside a virtual list: no handlers here, the list's on_item_click has them.
     const createRow = (c, i) =>
       h_flex()
-        .id(`wt-${i}`)
         .flex_none()
-        .h(44)
-        .px(10)
+        .h(ROW_HEIGHT)
+        .px(ROW_PAD)
         .gap(8)
         .items_center()
         .rounded(7)
         .cursor_pointer()
         .when(i === this.at, (el) => el.bg(t.selected))
         .when(i !== this.at, (el) => el.hover((s) => s.bg(t.hover)))
-        .on_click((_e, cx) => { this.at = i; this.submit(cx); })
-        .child(div().flex_none().w(16).text_color(t.accent).child("+"))
+        .child(div().flex_none().w(BOX).text_color(t.accent).child("+"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(`Create ${c.create}`))
         .child(div().flex_none().text_size(11).text_color(t.dim).child("wt switch -c"));
     const row = (c, i) => {
       if (c.create) return createRow(c, i);
       const on = i === this.at;
-      const there = c.path && spaceOf(c.path, all.filter((x) => x.path), this.on, spaceList, paneList);
+      const there = c.path && spaceOf(c.path, checkouts, this.on, spaceList, paneList);
       const picked = this.picked.has(c.path);
       const armed = Boolean(this.confirm?.some((x) => x.path === c.path));
+      // Drawn by hand: a Checkbox carries its own on_change, which a virtual row can't hold.
       const box = this.removable(c)
-        ? Checkbox.new(`wt-pick-${i}`)
-            .checked(picked)
-            .on_change((_checked, cx) => { this.toggle(c); cx.notify(); })
+        ? h_flex()
             .flex_none()
-            .size(16)
+            .size(BOX)
             .rounded(4)
             .border(1)
             .border_color(picked ? t.accent : t.dim)
             .when(picked, (el) => el.bg(t.accent))
             .items_center()
             .justify_center()
+            .cursor_pointer()
             .child(picked ? div().text_size(11).text_color(t.background).child("\u2713") : div())
-        : div().flex_none().w(16);
+        : div().flex_none().w(BOX);
       return h_flex()
-        .id(`wt-${i}`)
         .flex_none()
-        .h(44)
-        .px(10)
+        .h(ROW_HEIGHT)
+        .px(ROW_PAD)
         .gap(10)
         .items_center()
         .rounded(7)
         .when(on, (el) => el.bg(t.selected))
         .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
         .child(box)
-        // The open click sits beside the checkbox, not around it, so checking never opens.
-        .child(v_flex().id(`wt-open-${i}`).flex_1().min_w(0).h_full().justify_center().cursor_pointer().on_click(() => this.open(c)).child(
+        .child(v_flex().flex_1().min_w(0).h_full().justify_center().cursor_pointer().child(
           h_flex()
             .gap(8)
             .items_center()
@@ -377,14 +409,15 @@ export default class Worktrees extends View {
               .flex_1()
               .min_h(0)
               .child(
-                v_flex()
-                  .id("wt-list")
+                v_virtual_list("wt-list", rows.length, ROW_HEIGHT, (i) => rows[i].key,
+                  (range) => rows.slice(range.start, range.end).map((c, k) => row(c, range.start + k)))
                   .track_scroll(this.scroll)
                   .size_full()
-                  .overflow_y_scroll()
-                  .children(rows.map(row))
-                  .when(rows.length === 0, (el) => el.child(div().p(10).text_color(t.dim).child("No matching worktrees."))),
+                  // A press comes before its click: note where it landed for clickRow.
+                  .on_mouse_down("left", (e) => { this.pressX = e.local_position ? e.local_position.x / (settings().zoom || 1) : null; })
+                  .on_item_click((key, cx) => this.clickRow(key, cx)),
               )
+              .when(rows.length === 0, (el) => el.child(div().absolute().top(0).p(10).text_color(t.dim).child("No matching worktrees.")))
               .child(Scrollbar.vertical("wt-list").absolute().inset_0()),
           ),
       )
