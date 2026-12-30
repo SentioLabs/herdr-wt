@@ -29,28 +29,48 @@ const ago = (s) => {
   return d < 3600 ? `${Math.max(1, Math.round(d / 60))}m` : d < 86400 ? `${Math.round(d / 3600)}h` : d < 86400 * 60 ? `${Math.round(d / 86400)}d` : `${Math.round(d / 86400 / 30)}mo`;
 };
 
+// wt before JSON schema 2 (e.g. v0.61) prints a bare array with path, is_main,
+// working_tree and commit.timestamp on each item, and names remote branches "origin/foo".
+function parseList(stdout) {
+  const json = JSON.parse(stdout);
+  return Array.isArray(json) ? json : json.items;
+}
+
+function worktreeOf(i) {
+  return i.worktree?.path ? i.worktree : i.path ? { path: i.path, main: i.is_main, changes: i.working_tree } : null;
+}
+
 // Worktrees, local branches and remote branches from `wt list`. A branch without
-// a worktree has no path: choosing it runs `wt switch` on it. `dirty`: the
-// worktree has uncommitted changes, which `wt remove` refuses without --force.
+// a worktree has no path: choosing it runs `wt switch` on it. --minimal skips
+// comparing every branch with the default one, which takes seconds in a repo with
+// many branches whenever the default branch has moved. It skips uncommitted
+// changes too: dirtyPaths() reads those.
 async function branches(repo, on) {
-  const r = await exec("wt", ["list", "--branches", "--remotes", "--format=json"], { cwd: repo.top, on });
+  const args = ["list", "--branches", "--remotes", "--format=json"];
+  let r = await exec("wt", [...args, "--minimal"], { cwd: repo.top, on });
+  if (r.code !== 0) r = await exec("wt", args, { cwd: repo.top, on }); // an older wt has no --minimal
   if (r.code !== 0) throw new Error((r.stderr || "wt list failed.").trim());
-  const json = JSON.parse(r.stdout);
-  // wt before JSON schema 2 (e.g. v0.61) prints a bare array with path, is_main,
-  // working_tree and commit.timestamp on each item, and names remote branches "origin/foo".
-  return (Array.isArray(json) ? json : json.items).map((i) => {
-    const w = i.worktree?.path ? i.worktree : i.path ? { path: i.path, main: i.is_main, changes: i.working_tree } : null;
+  return parseList(r.stdout).map((i) => {
+    const w = worktreeOf(i);
     const remote = typeof i.remote === "string" ? i.remote : null;
     return {
       path: w?.path, branch: i.branch, main: Boolean(w?.main), remote,
       at: Date.parse(i.head?.committed_at ?? "") / 1000 || i.commit?.timestamp || 0,
-      dirty: Object.entries(w?.changes ?? {}).some(([k, v]) => k !== "diff" && v),
+      dirty: false,
       // What the filter matches, lowercased once rather than on every keystroke.
       hay: `${i.branch ?? ""} ${w?.path ?? ""}`.toLowerCase(),
       // The row's identity in the virtual list: a path, or else a branch on its remote.
       key: w?.path ?? `${remote ?? ""}:${i.branch}`,
     };
   });
+}
+
+// The worktrees with uncommitted changes, which `wt remove` refuses without --force.
+async function dirtyPaths(repo, on) {
+  const r = await exec("wt", ["list", "--format=json"], { cwd: repo.top, on });
+  if (r.code !== 0) throw new Error((r.stderr || "wt list failed.").trim());
+  const isDirty = (w) => Object.entries(w?.changes ?? {}).some(([k, v]) => k !== "diff" && v);
+  return new Set(parseList(r.stdout).map(worktreeOf).filter(isDirty).map((w) => w.path));
 }
 
 // Whether a press at x, in the row's own pixels, lands on its checkbox. Rows span the
@@ -114,6 +134,7 @@ export default class Worktrees extends View {
     this.userHome = this.on ? null : home();
     this.text = props()?.branch ?? "";
     this.list = undefined; // the rows, once read
+    this.checking = false; // still reading which worktrees have uncommitted changes
     this.at = 0;
     this.confirm = null; // the checkouts armed for removal: a second ⌘⇧⌫ removes them
     this.picked = new Set(); // paths of the checked worktrees
@@ -144,6 +165,7 @@ export default class Worktrees extends View {
         const repo = await repoOf(this.folder, this.on);
         if (repo) this.list = await branches(repo, this.on);
         this.repo = repo;
+        if (repo) this.readChanges(cx);
         cx.notify();
         // The input mounts only once loading is done. A focus call made earlier lands on nothing.
         cx.timer.after(100, () => this.input.focus());
@@ -156,6 +178,23 @@ export default class Worktrees extends View {
     const p = props() ?? {};
     // A key binding passes no props: use the shown space, so remote spaces exec on their machine.
     return spaces().find((s) => s.id === p.space) ?? (p.folder ? { folder: p.folder, machine: p.machine ?? null, name: "" } : spaces().find((s) => s.active));
+  }
+
+  // Marks the worktrees with uncommitted changes, once the list already shows.
+  readChanges(cx) {
+    const list = this.list;
+    this.checking = true;
+    cx.spawn(async (cx) => {
+      let dirty = new Set(), failure = "";
+      try { dirty = await dirtyPaths(this.repo, this.on); } catch (error) { failure = String(error); }
+      if (this.list !== list) return; // read again since, which has its own check
+      this.list = list.map((c) => ({ ...c, dirty: dirty.has(c.path) }));
+      // An armed removal has to warn about the changes too.
+      if (this.confirm) this.confirm = this.list.filter((c) => this.confirm.some((armed) => armed.path === c.path && c.path));
+      if (failure) this.error = failure;
+      this.checking = false;
+      cx.notify();
+    });
   }
 
   close() {
@@ -285,6 +324,7 @@ export default class Worktrees extends View {
     const targets = this.picked.size ? this.list.filter((c) => this.picked.has(c.path)) : [this.items()[this.at]].filter((c) => this.removable(c));
     if (this.busy || !targets.length) return;
     const same = this.confirm && this.confirm.map((c) => c.path).join("\n") === targets.map((c) => c.path).join("\n");
+    if (same && this.checking) return; // the warning may still change
     if (same) cx.spawn(async (cx) => this.drop(targets, cx));
     else this.confirm = targets;
   }
@@ -309,7 +349,10 @@ export default class Worktrees extends View {
         if (r.code !== 0) failed.push(`${c.branch ?? c.path}: ${(r.stderr || r.stdout || "wt remove failed.").trim()}`);
       } catch (error) { failed.push(`${c.branch ?? c.path}: ${error}`); }
     }
-    try { this.list = await branches(this.repo, this.on); } catch (error) { failed.push(String(error)); }
+    try {
+      this.list = await branches(this.repo, this.on);
+      this.readChanges(cx);
+    } catch (error) { failed.push(String(error)); }
     // Worktrees that failed to go stay checked.
     this.picked = new Set(this.list.filter((c) => c.path && this.picked.has(c.path)).map((c) => c.path));
     this.error = failed.join("\n");
